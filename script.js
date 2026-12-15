@@ -9,8 +9,27 @@ function load(key, fallback) {
   catch { return fallback; }
 }
 function save() {
-  localStorage.setItem('bb-expenses', JSON.stringify(expenses));
-  localStorage.setItem('bb-budget', JSON.stringify(budget));
+  try {
+    localStorage.setItem('bb-expenses', JSON.stringify(expenses));
+    localStorage.setItem('bb-budget', JSON.stringify(budget));
+  } catch { toast('Browser storage is full. Delete old receipts.'); }
+}
+
+// Shrinks a receipt photo so it fits in localStorage (max 800px, JPEG)
+function shrink(file) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, 800 / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width * scale;
+      canvas.height = img.height * scale;
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL('image/jpeg', 0.7));
+    };
+    img.onerror = () => resolve(null);
+    img.src = URL.createObjectURL(file);
+  });
 }
 
 // 2. Small helpers
@@ -46,6 +65,7 @@ function chart(id, data, color = '') {
 function render() {
   const spent = total(expenses);
   const left = (Math.round(budget * 100) - Math.round(spent * 100)) / 100;
+  const pct = budget > 0 ? spent / budget * 100 : 0; // % of budget used
   $('total-budget').textContent = money(budget);
   $('total-expenses').textContent = money(spent);
   $('remaining-budget').textContent = money(left);
@@ -58,13 +78,22 @@ function render() {
     .map(([m, v]) => [monthName(m), v]);
   chart('dash-categories', byCategory);
   chart('report-categories', byCategory);
-  chart('dash-months', byMonth.slice(-6), 'green');
-  chart('report-months', byMonth, 'green');
+  chart('dash-months', byMonth.slice(-6), 'alt');
+  chart('report-months', byMonth, 'alt');
   chart('versus', [['Budget', budget], ['Actual expenses', spent]]);
 
   const newest = [...expenses].sort((a, b) => b.date.localeCompare(a.date));
   $('recent').innerHTML = newest.slice(0, 5).map(e =>
     `<li><span>${safe(e.title)} (${e.category})</span><b>${money(e.amount)}</b></li>`).join('') || '<li>No transactions yet.</li>';
+
+  // Card notes and the budget utilisation bar
+  $('sub-spent').textContent = budget ? `${pct.toFixed(1)}% of budget used` : 'Set a budget to track usage';
+  $('sub-left').textContent = !budget ? 'Set a budget first' : left < 0 ? 'Over budget!' : `${(100 - pct).toFixed(1)}% remaining`;
+  $('sub-left').className = 'sub ' + (left < 0 ? 'negative' : 'good');
+  $('sub-count').textContent = expenses.length ? 'Latest: ' + new Date(newest[0].date + 'T00:00').toLocaleDateString('en-IN') : 'No expenses yet';
+  $('util-bar').style.width = Math.min(pct, 100) + '%';
+  $('util-bar').className = pct >= 100 ? 'over' : pct >= 75 ? 'warn' : '';
+  $('util-text').textContent = budget ? `${pct.toFixed(1)}% of ${money(budget)} used` : 'Set your budget in Budget Settings.';
 
   renderTable();
   renderMonth();
@@ -78,10 +107,11 @@ function renderTable() {
     .filter(e => !category || e.category === category)
     .sort((a, b) => b.date.localeCompare(a.date));
   $('rows').innerHTML = list.map(e => `
-    <tr><td>${safe(e.title)}<br><small>${e.payment}${e.description ? ': ' + safe(e.description) : ''}</small></td>
-    <td>${e.category}</td><td>${new Date(e.date + 'T00:00').toLocaleDateString('en-IN')}</td><td>${money(e.amount)}</td>
-    <td><button class="light" data-edit="${e.id}">Edit</button> <button class="danger" data-delete="${e.id}">Delete</button></td></tr>`).join('')
-    || '<tr><td colspan="5">No matching transactions.</td></tr>';
+    <tr><td>${safe(e.title)}${e.description ? '<br><small>' + safe(e.description) + '</small>' : ''}</td>
+    <td><span class="tag">${e.category}</span></td><td>${new Date(e.date + 'T00:00').toLocaleDateString('en-IN')}</td>
+    <td>${e.payment}</td><td><b>${money(e.amount)}</b></td>
+    <td>${e.receipt ? `<button class="light" data-receipt="${e.id}">Receipt</button> ` : ''}<button class="light" data-edit="${e.id}">Edit</button> <button class="danger" data-delete="${e.id}">Delete</button></td></tr>`).join('')
+    || '<tr><td colspan="6">No matching transactions.</td></tr>';
 }
 
 function renderMonth() {
@@ -92,19 +122,27 @@ function renderMonth() {
 
 // 5. Navigation: show the section named in the address bar
 function showPage() {
-  const id = location.hash.slice(1) || 'dashboard';
-  document.querySelectorAll('section').forEach(s => s.classList.toggle('active', s.id === id));
+  const sections = [...document.querySelectorAll('section')];
+  const hash = location.hash.slice(1);
+  const id = sections.some(s => s.id === hash) ? hash : 'dashboard'; // unknown hash -> dashboard
+  sections.forEach(s => s.classList.toggle('active', s.id === id));
   document.querySelectorAll('nav a').forEach(a => a.classList.toggle('active', a.hash === '#' + id));
+  document.body.classList.remove('open'); // close the mobile menu
   window.scrollTo(0, 0);
 }
+showPage(); // run early, so a later error cannot leave the page blank
+window.addEventListener('hashchange', showPage);
 
 // 6. Events: what happens when the user does something
-$('expense-form').addEventListener('submit', event => {
+$('expense-form').addEventListener('submit', async event => {
   event.preventDefault(); // stop the page from reloading
   const expense = { id: editId ?? Date.now() };
   ['title','amount','category','date','payment','description'].forEach(f => expense[f] = $(f).value.trim());
   expense.amount = Number(expense.amount);
   if (!expense.title) return toast('Enter an expense title');
+  const file = $('receipt').files[0];
+  const old = expenses.find(e => e.id === editId);
+  expense.receipt = file ? await shrink(file) : old?.receipt; // keep the old receipt when editing
   if (editId) expenses = expenses.map(e => e.id === editId ? expense : e);
   else expenses.push(expense);
   save(); render();
@@ -120,7 +158,11 @@ $('expense-form').addEventListener('reset', () => {
 });
 
 $('rows').addEventListener('click', event => {
-  const { edit, delete: remove } = event.target.dataset;
+  const { edit, delete: remove, receipt } = event.target.dataset;
+  if (receipt) { // open the receipt image in a new tab
+    const src = expenses.find(e => e.id === Number(receipt)).receipt;
+    fetch(src).then(r => r.blob()).then(b => window.open(URL.createObjectURL(b)));
+  }
   if (edit) {
     const expense = expenses.find(e => e.id === Number(edit));
     editId = expense.id;
@@ -144,7 +186,8 @@ $('budget-form').addEventListener('submit', event => {
 $('search').addEventListener('input', renderTable);
 $('filter').addEventListener('change', renderTable);
 $('month').addEventListener('input', renderMonth);
-window.addEventListener('hashchange', showPage);
+$('menu').addEventListener('click', () => document.body.classList.toggle('open'));
+$('overlay').addEventListener('click', () => document.body.classList.remove('open'));
 
 // 7. Start the app
 categories.forEach(c => { $('category').add(new Option(c)); $('filter').add(new Option(c)); });
@@ -152,4 +195,3 @@ $('date').value = today();
 $('month').value = today().slice(0, 7);
 $('budget').value = budget;
 render();
-showPage();
